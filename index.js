@@ -199,6 +199,8 @@ export async function assertSafeResolvedHost(host) {
 
 export function apply(ctx, config) {
   const CFG = config ?? {};
+  // 通用 JSON 解析兜底（上移到常量区，避免文件末尾定义/前文引用）
+  const safeJson = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : {}; } catch { return {}; } };
   // trace 落盘位置：显式配置优先，否则 workspace 下（与 state/inbox 同址；HOME 兜底）
   tracePath = CFG.traceFile ?? join(CFG.workspace ?? process.env.HOME ?? process.env.USERPROFILE ?? process.cwd(), '.harness-mate-trace.log');
   trace('PLUGIN_VERSION=' + JSON.stringify(PLUGIN_VERSION) + ' url=' + (import.meta.url || ''));
@@ -255,6 +257,10 @@ export function apply(ctx, config) {
     const prev = threadQueues.get(key) ?? Promise.resolve();
     const next = prev.then(task, task).catch(() => {});
     threadQueues.set(key, next);
+    // 队列跑空即删键，避免每个会话留一条永久 Promise 链（长跑内存泄漏）
+    next.finally(() => {
+      if (threadQueues.get(key) === next) threadQueues.delete(key);
+    });
     return next;
   }
 
@@ -1596,8 +1602,6 @@ export function apply(ctx, config) {
       if (round?.agent && ownedAgents.get(round.agent) === round) ownedAgents.delete(round.agent);
     }
   }
-
-  const safeJson = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : {}; } catch { return {}; } };
 
   // ───────────────────────── 启动 / 清理 ─────────────────────────
   //
