@@ -24,7 +24,9 @@
  */
 
 import { createHmac } from 'node:crypto';
+import * as nodeFs from 'node:fs';
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { basename, isAbsolute, join } from 'node:path';
 // ★ 官方姿势（dsh-headless 同款）：Agent 的模型选择必须通过 installModelSelection
 // 安装到 agent 作用域；它负责在 system-prompt/assemble 时注入 {{provider}}/{{model}}
@@ -122,7 +124,46 @@ const UPLOAD_ALLOWED_EXT = new Set([...IMAGE_EXT, ...DOC_EXT, ...AUDIO_EXT, ...V
 const UPLOAD_MAX_PLAIN_BYTES = 16 * 1024 * 1024;      // 普通文件上限（协议）
 const UPLOAD_MAX_MEDIA_BYTES = 1024 * 1024 * 1024;    // 音视频上限（协议）
 const DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024;
+const DOWNLOAD_MAX_REDIRECTS = 5;
 const MAX_FILES_PER_ROUND = 5;
+
+/** 入站 URL SSRF 护栏：仅 http(s)；拒绝 localhost / 私网 / 链路本地 / ULA / 非公网裸 IP */
+export function assertSafeInboundUrl(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl ?? '')); } catch {
+    throw new Error(`非法 URL：${String(rawUrl ?? '').slice(0, 80)}`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`拒绝非 http(s) 协议：${u.protocol}`);
+  }
+  const host = String(u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) throw new Error('URL 缺少主机名');
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0') {
+    throw new Error(`拒绝本地主机：${host}`);
+  }
+  const ipVer = isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split('.').map((n) => Number(n));
+    const [a, b] = parts;
+    const privateV4 =
+      a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127)   // CGNAT
+      || a >= 224;                            // 组播/保留
+    if (privateV4) throw new Error(`拒绝非公网 IPv4：${host}`);
+  } else if (ipVer === 6) {
+    const h = host;
+    const privateV6 =
+      h === '::1' || h === '::'
+      || h.startsWith('fc') || h.startsWith('fd')   // fc00::/7 ULA
+      || h.startsWith('fe80:')                      // link-local
+      || h.startsWith('::ffff:');                   // IPv4-mapped（再走一层太复杂，直接拒）
+    if (privateV6) throw new Error(`拒绝非公网 IPv6：${host}`);
+  }
+  return u.href;
+}
 
 export function apply(ctx, config) {
   const CFG = config ?? {};
@@ -290,20 +331,54 @@ export function apply(ctx, config) {
     return dir;
   }
 
-  /** 下载一个文件到收件目录，返回本地绝对路径 */
+  /** 下载一个文件到收件目录，返回本地绝对路径（SSRF 校验 + 逐跳重定向 + 流式累计上限） */
   async function downloadToInbox(url, nameHint) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(120000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0) throw new Error('文件内容为空');
-    if (buf.length > DOWNLOAD_MAX_BYTES) throw new Error(`文件过大（${(buf.length / 1048576).toFixed(1)}MB > 200MB）`);
+    let current = assertSafeInboundUrl(url);
+    let res = null;
+    for (let hop = 0; hop <= DOWNLOAD_MAX_REDIRECTS; hop++) {
+      assertSafeInboundUrl(current);
+      res = await fetch(current, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(120000),
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        if (hop === DOWNLOAD_MAX_REDIRECTS) throw new Error(`重定向超过 ${DOWNLOAD_MAX_REDIRECTS} 跳`);
+        const loc = res.headers.get('location');
+        if (!loc) throw new Error(`HTTP ${res.status} 重定向但无 Location`);
+        current = assertSafeInboundUrl(new URL(loc, current).href);
+        continue;
+      }
+      break;
+    }
+    if (!res?.ok) throw new Error(`HTTP ${res?.status ?? '?'}`);
+    if (!res.body) throw new Error('响应无 body');
+
+    const chunks = [];
+    let total = 0;
+    try {
+      for await (const chunk of res.body) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > DOWNLOAD_MAX_BYTES) {
+          try { await res.body.cancel?.(); } catch { /* 忽略 */ }
+          throw new Error(`文件过大（>${(DOWNLOAD_MAX_BYTES / 1048576).toFixed(0)}MB）`);
+        }
+        chunks.push(buf);
+      }
+    } catch (e) {
+      if (String(e?.message ?? e).includes('文件过大')) throw e;
+      throw e;
+    }
+    if (total === 0) throw new Error('文件内容为空');
+    const fileBuf = Buffer.concat(chunks, total);
+
     let name = safeFileName(nameHint || '');
     if (name === 'file.bin') {
-      try { name = safeFileName(decodeURIComponent(new URL(url).pathname.split('/').pop() || '')); } catch { /* 保持默认名 */ }
+      try { name = safeFileName(decodeURIComponent(new URL(current).pathname.split('/').pop() || '')); } catch { /* 保持默认名 */ }
     }
     const local = join(inboxDir(), `${Date.now()}-${name}`);
-    writeFileSync(local, buf);
-    trace(`已下载入站文件 → ${local}（${buf.length} bytes）`);
+    writeFileSync(local, fileBuf);
+    trace(`已下载入站文件 → ${local}（${fileBuf.length} bytes）`);
     return local;
   }
 
@@ -383,15 +458,22 @@ export function apply(ctx, config) {
     const name = cleanLocalName(filePath);
     const ext = fileExtOf(name);
     if (!UPLOAD_ALLOWED_EXT.has(ext)) throw new Error(`扩展名 .${ext || '(无)'} 不在网关允许列表`);
-    const buf = readFileSync(filePath);
-    if (buf.length === 0) throw new Error('文件为空');
+    const st = statSync(filePath);
+    if (!st?.size) throw new Error('文件为空');
     const limit = (AUDIO_EXT.has(ext) || VIDEO_EXT.has(ext)) ? UPLOAD_MAX_MEDIA_BYTES : UPLOAD_MAX_PLAIN_BYTES;
-    if (buf.length > limit) throw new Error(`超过大小上限（${(buf.length / 1048576).toFixed(1)}MB）`);
+    if (st.size > limit) throw new Error(`超过大小上限（${(st.size / 1048576).toFixed(1)}MB）`);
+    // Node 19.7+/18.19+：优先 openAsBlob 走文件句柄，避免整文件读进内存；旧环境回退 readFileSync
+    let fileBlob;
+    if (typeof nodeFs.openAsBlob === 'function') {
+      fileBlob = await nodeFs.openAsBlob(filePath);
+    } else {
+      fileBlob = new Blob([readFileSync(filePath)]);
+    }
     const form = new FormData();
     form.append('bot_id', String(CFG.botId ?? ''));
     form.append('bot_key', String(CFG.botKey ?? ''));
     form.append('thread_id', tid);                      // 平台用 Conversation.thread_id 定位会话（必填）
-    form.append('file', new Blob([buf]), name);
+    form.append('file', fileBlob, name);
     const res = await fetch(CFG.uploadUrl ?? DEFAULT_UPLOAD_URL, {
       method: 'POST',
       body: form,
@@ -758,7 +840,7 @@ export function apply(ctx, config) {
       if (finished) return;
       if (!acc && !final) return;
 
-      const limit = CFG.maxReplyChars ?? 4000;
+      const limit = CFG.maxReplyChars ?? 40960;
       const full = acc.slice(0, limit);
       const truncated = acc.length > limit;
       let text = '';
@@ -962,28 +1044,43 @@ export function apply(ctx, config) {
     }, round.accountId);
 
     return new Promise((resolve, reject) => {
-      // 超时/取消不自己造：官方 TimedQuestionWait 在"无 Client 认领"时自带 deadline 定时器
-      // （deadline = 工具的 timeout 参数，默认 120s），到点 close() 并 abort request.signal，
-      // reason 即官方构造的 UserQuestionError(ASK_TIMED_OUT)。官方 answerer 的职责 =
-      // 监听 signal、把 abort 转成 reject(signal.reason)：经 ask() → askTimed 的
-      // `if (wait.signal.aborted) throw wait.signal.reason` → 命中 ASK_TIMED_OUT →
-      // 工具返回 { pending: true }（agent 继续，用户之后仍可回答）。turn 被取消时同理透传。
+      // 官方 TimedQuestionWait 的 deadline 只在「没有 Client 认领」时才生效；
+      // 本插件用 { prepend: true } 认领后，官方定时器不会再跑，必须自建兜底，
+      // 否则用户不答会永久挂起。finish / abort / 超时 三路都要清定时器。
       const signal = request.signal;
+      const questionTimeoutMs = Number(CFG.questionTimeoutMs ?? 120000) || 120000;
       let settled = false;
-      const onAbort = () => {
+      let timer = null;
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        signal?.removeEventListener('abort', onAbort);
+        openQuestions.delete(key);
+      };
+      const settleReject = (err) => {
         if (settled) return;
         settled = true;
-        openQuestions.delete(key);
-        warn(`提问等待被中断（${signal?.reason?.code ?? signal?.reason?.name ?? 'abort'}），透传官方机制`);
-        reject(signal?.reason);                      // 官方 ASK_TIMED_OUT 真类 / 取消原因，原样透传
+        cleanup();
+        reject(err);
       };
+      const onAbort = () => {
+        warn(`提问等待被中断（${signal?.reason?.code ?? signal?.reason?.name ?? 'abort'}），透传官方机制`);
+        settleReject(signal?.reason);                // 官方取消原因，原样透传
+      };
+      timer = setTimeout(() => {
+        warn(`提问等待超时（${questionTimeoutMs}ms），按 ASK_TIMED_OUT 拒绝`);
+        const err = Object.assign(new Error('ASK_TIMED_OUT'), {
+          code: 'ASK_TIMED_OUT',
+          name: 'UserQuestionError',
+        });
+        settleReject(err);
+      }, questionTimeoutMs);
       openQuestions.set(key, {
         callId,
         questions,
         finish(batch) {
+          if (settled) return;
           settled = true;
-          signal?.removeEventListener('abort', onAbort);
-          openQuestions.delete(key);
+          cleanup();
           resolve(batch);                            // batch 已是 { answers: [...] }（answerResult 直接取 .answers）
         },
       });
