@@ -24,6 +24,7 @@
  */
 
 import { createHmac } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import * as nodeFs from 'node:fs';
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
@@ -127,6 +128,34 @@ const DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024;
 const DOWNLOAD_MAX_REDIRECTS = 5;
 const MAX_FILES_PER_ROUND = 5;
 
+/** 私网 / 保留 / 链路本地 / ULA 判定（字面量 IP 与 DNS 解析结果共用） */
+export function isUnsafeResolvedAddress(addr) {
+  const host = String(addr ?? '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return true;
+  const ipVer = isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split('.').map((n) => Number(n));
+    const [a, b] = parts;
+    return (
+      a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127)   // CGNAT
+      || a >= 224                             // 组播/保留
+    );
+  }
+  if (ipVer === 6) {
+    return (
+      host === '::1' || host === '::'
+      || host.startsWith('fc') || host.startsWith('fd')   // fc00::/7 ULA
+      || host.startsWith('fe80:')                         // link-local
+      || host.startsWith('::ffff:')                       // IPv4-mapped
+    );
+  }
+  return false;
+}
+
 /** 入站 URL SSRF 护栏：仅 http(s)；拒绝 localhost / 私网 / 链路本地 / ULA / 非公网裸 IP */
 export function assertSafeInboundUrl(rawUrl) {
   let u;
@@ -141,28 +170,31 @@ export function assertSafeInboundUrl(rawUrl) {
   if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0') {
     throw new Error(`拒绝本地主机：${host}`);
   }
-  const ipVer = isIP(host);
-  if (ipVer === 4) {
-    const parts = host.split('.').map((n) => Number(n));
-    const [a, b] = parts;
-    const privateV4 =
-      a === 0 || a === 10 || a === 127
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 100 && b >= 64 && b <= 127)   // CGNAT
-      || a >= 224;                            // 组播/保留
-    if (privateV4) throw new Error(`拒绝非公网 IPv4：${host}`);
-  } else if (ipVer === 6) {
-    const h = host;
-    const privateV6 =
-      h === '::1' || h === '::'
-      || h.startsWith('fc') || h.startsWith('fd')   // fc00::/7 ULA
-      || h.startsWith('fe80:')                      // link-local
-      || h.startsWith('::ffff:');                   // IPv4-mapped（再走一层太复杂，直接拒）
-    if (privateV6) throw new Error(`拒绝非公网 IPv6：${host}`);
+  if (isIP(host) && isUnsafeResolvedAddress(host)) {
+    throw new Error(`拒绝非公网地址：${host}`);
   }
   return u.href;
+}
+
+/** DNS 级 SSRF：lookup 全部地址，任一命中私网/保留即拒；解析失败也拒（兜住数字形式 IP） */
+export async function assertSafeResolvedHost(host) {
+  const h = String(host ?? '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h) throw new Error('URL 缺少主机名');
+  let results;
+  try {
+    results = await dnsLookup(h, { all: true });
+  } catch (e) {
+    throw new Error(`DNS 解析失败：${h}（${e?.code ?? e?.message ?? e}）`);
+  }
+  if (!Array.isArray(results) || results.length === 0) {
+    throw new Error(`DNS 解析失败：${h}`);
+  }
+  for (const r of results) {
+    const addr = String(r?.address ?? '');
+    if (isUnsafeResolvedAddress(addr)) {
+      throw new Error(`拒绝解析到非公网地址：${h} → ${addr}`);
+    }
+  }
 }
 
 export function apply(ctx, config) {
@@ -336,7 +368,8 @@ export function apply(ctx, config) {
     let current = assertSafeInboundUrl(url);
     let res = null;
     for (let hop = 0; hop <= DOWNLOAD_MAX_REDIRECTS; hop++) {
-      assertSafeInboundUrl(current);
+      current = assertSafeInboundUrl(current);
+      await assertSafeResolvedHost(new URL(current).hostname);
       res = await fetch(current, {
         redirect: 'manual',
         signal: AbortSignal.timeout(120000),
@@ -841,24 +874,26 @@ export function apply(ctx, config) {
       if (!acc && !final) return;
 
       const limit = CFG.maxReplyChars ?? 40960;
-      const full = acc.slice(0, limit);
+      const suffix = '…（已截断）';
       const truncated = acc.length > limit;
+      // 先扣后缀长度，避免 full+suffix 顶破平台 40960 整条被拒
+      const body = acc.slice(0, Math.max(0, truncated ? limit - suffix.length : limit));
       let text = '';
       let delta = false;
 
       if (final || isRoom()) {
-        // done 帧 / 群聊：发全量
-        text = final && truncated ? full + '…（已截断）' : full;
-        sent = full;
-      } else if (full.startsWith(sent)) {
+        // done 帧 / 群聊：发全量（截断时 body+suffix ≤ limit）
+        text = final && truncated ? body + suffix : body;
+        sent = body;
+      } else if (body.startsWith(sent)) {
         // 正常流式：只发新增后缀
-        text = full.slice(sent.length);
-        sent = full;
+        text = body.slice(sent.length);
+        sent = body;
         delta = true;
       } else {
         // 内容被重写/回退：发全量重置基线
-        text = full;
-        sent = full;
+        text = body;
+        sent = body;
       }
 
       if (!text && !final) return;
@@ -1077,11 +1112,19 @@ export function apply(ctx, config) {
       openQuestions.set(key, {
         callId,
         questions,
+        timer,
         finish(batch) {
           if (settled) return;
           settled = true;
           cleanup();
           resolve(batch);                            // batch 已是 { answers: [...] }（answerResult 直接取 .answers）
+        },
+        dispose() {
+          const err = Object.assign(new Error('ASK_DISPOSED'), {
+            code: 'ASK_DISPOSED',
+            name: 'UserQuestionError',
+          });
+          settleReject(err);
         },
       });
       if (signal?.aborted) onAbort();
@@ -1592,6 +1635,11 @@ export function apply(ctx, config) {
 
   ctx.on('dispose', () => {
     disposed = true;
+    const pending = [...openQuestions.values()];
+    for (const q of pending) {
+      try { q.dispose?.(); } catch { /* 忽略单条清理失败 */ }
+    }
+    openQuestions.clear();
     clearReconnectTimer();
     dropSocket('插件卸载');
   });
